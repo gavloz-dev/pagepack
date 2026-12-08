@@ -1,6 +1,7 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,16 @@ class Handler(BaseHTTPRequestHandler):
         self.server.requests.append(self.path)
         if self.path == "/robots.txt":
             payload, mime = b"User-agent: *\nDisallow: /hidden*\n", "text/plain"
+        elif self.path == "/app":
+            payload, mime = b"<title>Dynamic app</title><div id='root'></div><script src='/app.js'></script>", "text/html; charset=utf-8"
+        elif self.path == "/app.js":
+            payload, mime = (b"document.querySelector('#root').innerHTML = "
+                             b"'<main><h1>Rendered documentation</h1><p>Fetched application content.</p></main>';"
+                             b"fetch('/hidden-capture').catch(()=>{});"
+                             b"fetch('http://127.0.0.1:1/other-origin').catch(()=>{});",
+                             "text/javascript")
+        elif self.path == "/challenge":
+            payload, mime = b"<title>Just a moment...</title><script src='/app.js'></script>", "text/html; charset=utf-8"
         elif self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/hidden-capture")
@@ -45,7 +56,7 @@ class PagePackTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(HERE / "pagepack.py"), "--out",
              str(out or self.out), *map(str, args)],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=35,
         )
 
     def index(self):
@@ -117,6 +128,54 @@ class PagePackTests(unittest.TestCase):
         doc = (self.out / self.index()[0]["file"]).read_text()
         self.assertIn("First product", doc)
         self.assertIn("Second product", doc)
+
+    def test_adaptive_chunks_preserve_table_and_fence(self):
+        src = self.work / "input"
+        src.mkdir()
+        (src / "reference.html").write_text(
+            "<main><h1>Guide</h1><h2>Usage</h2><table><tr><th>Switch</th><th>Value</th>"
+            "</tr><tr><td>Flag</td><td>Yes</td></tr></table><pre>test code</pre>"
+            "<h2>Details</h2><p>" + "Long paragraph " * 40 + "</p></main>"
+        )
+        self.assertEqual(self.run_cli("--html-dir", src, "--chunk-chars", 256).returncode, 0)
+        rows = [json.loads(x) for x in (self.out / "chunks.jsonl").read_text().splitlines()]
+        self.assertEqual(self.index()[0]["page_type"], "reference")
+        usage = next(x for x in rows if "| Flag | Yes |" in x["markdown"])
+        self.assertEqual(usage["heading_path"], ["Guide", "Usage"])
+        self.assertIn("test code", usage["markdown"])
+        self.assertTrue(any(x["oversized"] for x in rows))
+
+    def test_custom_content_scope(self):
+        src = self.work / "input"
+        src.mkdir()
+        (src / "home.html").write_text("<body><main>Wrong landmark</main><section id='content'>Target paragraph</section></body>")
+        self.assertEqual(self.run_cli("--html-dir", src, "--selector", "#content").returncode, 0)
+        doc = (self.out / self.index()[0]["file"]).read_text()
+        self.assertIn("Target paragraph", doc)
+        self.assertNotIn("Wrong landmark", doc)
+        self.assertEqual(self.index()[0]["extraction"], "selector")
+
+    @unittest.skipUnless(os.environ.get("PAGEPACK_TEST_RENDER") == "1", "optional Chromium integration")
+    def test_javascript_url_to_markdown_respects_scope(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.requests = []
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                result = self.run_cli("--url", base + "/app", "--url", base + "/challenge",
+                                      "--render", "auto", "--wait-for", "main")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                good, blocked = self.index()
+                self.assertEqual(good["status"], "ok", (good, server.requests, result.stderr))
+                self.assertTrue(good["rendered"])
+                self.assertEqual(blocked["status"], "error")
+                self.assertIn("access challenge", blocked["error"])
+                self.assertIn("# Rendered documentation", (self.out / good["file"]).read_text())
+                self.assertEqual(server.requests, ["/robots.txt", "/app", "/app.js", "/challenge"])
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_url_batch_robots_cache_duplicates_and_redirect(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:

@@ -13,6 +13,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from bs4 import BeautifulSoup
 from markdownify import markdownify
 from protego import Protego
+from soupsieve import SelectorSyntaxError
+
+from adaptive import choose_scope, chunks, page_shape, shell
 
 AGENT = "PagePack"
 MAX_BYTES = 4 * 1024 * 1024
@@ -54,6 +57,16 @@ class Fetcher:
         req = Request(url, headers={"User-Agent": AGENT, "Accept": accept})
         return self.opener.open(req, timeout=15)
 
+    @staticmethod
+    def crawl_delay(rules):
+        delay = rules.crawl_delay(AGENT) or 0
+        rate = rules.request_rate(AGENT)
+        if rate and rate.requests:
+            delay = max(delay, rate.seconds / rate.requests)
+        if delay > 60:
+            raise ValueError("crawl delay exceeds 60 seconds; skipped")
+        return max(1, delay)
+
     def fetch(self, url):
         u = urlsplit(url)
         origin = u.scheme + "://" + u.netloc.lower()
@@ -71,12 +84,7 @@ class Fetcher:
         rules = self.robots[origin]
         if not rules.can_fetch(url, AGENT):
             raise ValueError("robots.txt disallows this URL")
-        delay = rules.crawl_delay(AGENT) or 0
-        rate = rules.request_rate(AGENT)
-        if rate and rate.requests:
-            delay = max(delay, rate.seconds / rate.requests)
-        if delay > 60:
-            raise ValueError("crawl delay exceeds 60 seconds; skipped")
+        delay = self.crawl_delay(rules)
         with self.request(url, origin, delay, "text/html,application/xhtml+xml") as response:
             if response.headers.get_content_type() not in {"text/html", "application/xhtml+xml"}:
                 raise ValueError("response is not HTML")
@@ -87,20 +95,24 @@ def normalized(value):
     return " ".join(value.split())
 
 
-def convert(data, source, is_url, encoding=None):
+class RenderNeeded(ValueError):
+    pass
+
+
+def convert(data, source, is_url, encoding=None, selector=None, full=False, rendered=False):
     soup = BeautifulSoup(data, "html.parser", from_encoding=encoding)
     if soup.select_one('input[type="password"]'):
         raise ValueError("page appears to require sign-in")
     lang = soup.html.get("lang") if soup.html else None
     title = normalized(soup.title.get_text(" ", strip=True)) if soup.title else ""
-    roots = soup.select("main, [role=main]")
-    if roots:
-        scope = max(roots, key=lambda x: len(x.get_text(" ", strip=True)))
-    else:
-        articles = soup.select("article")
-        scope = articles[0] if len(articles) == 1 else (soup.body or soup)
+    if title.lower() in {"just a moment...", "attention required! | cloudflare", "access denied", "verify you are human"}:
+        raise ValueError("page appears to be an access challenge; not converted")
+    if shell(soup, soup.body or soup):
+        raise RenderNeeded("JavaScript shell: try --render auto or supply rendered HTML")
+    scope, extraction = choose_scope(soup, selector, full)
     if not title and scope.h1:
         title = normalized(scope.h1.get_text(" ", strip=True))
+    needs_render = shell(soup, scope)
     for node in scope.select(
         "script, style, noscript, template, nav, aside, footer, form, iframe, svg, "
         "canvas, object, embed, [hidden], [aria-hidden=true], [role=navigation]"
@@ -123,6 +135,8 @@ def convert(data, source, is_url, encoding=None):
             link["href"] = target
         else:
             del link["href"]
+    if needs_render:
+        raise RenderNeeded("JavaScript shell: try --render auto or supply rendered HTML")
     if not normalized(scope.get_text(" ", strip=True)):
         raise ValueError("no text content extracted")
     body = markdownify(str(scope), heading_style="ATX", bullets="-", table_infer_header=True).strip()
@@ -130,8 +144,15 @@ def convert(data, source, is_url, encoding=None):
         raise ValueError("no Markdown extracted")
     title = title or source
     meta = {"source": source, "title": title, "language": lang or None, "content_sha256": hashlib.sha256(body.encode()).hexdigest()}
+    quality = []
+    if len(normalized(scope.get_text(" ", strip=True))) < 80:
+        quality.append("short_content")
+    if extraction == "body":
+        quality.append("no_primary_landmark")
+    meta.update({"page_type": page_shape(scope), "extraction": extraction,
+                 "rendered": rendered, "warnings": quality})
     front = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in meta.items())
-    return f"---\n{front}\n---\n\n{body}\n", meta
+    return f"---\n{front}\n---\n\n{body}\n", meta, body
 
 
 def sources(args):
@@ -156,7 +177,18 @@ def run(argv=None):
     cli.add_argument("--url-file", type=Path, help="text file with one URL per line")
     cli.add_argument("--html-dir", type=Path, help="directory of saved HTML files")
     cli.add_argument("--out", required=True, type=Path, help="new directory for docs and index")
+    cli.add_argument("--render", choices=("off", "auto", "always"), default="off",
+                     help="opt-in Chromium for detected JavaScript shells or every permitted URL")
+    cli.add_argument("--wait-for", help="optional visible CSS selector to wait for when rendering")
+    scope = cli.add_mutually_exclusive_group()
+    scope.add_argument("--selector", help="override automatic content selection with a CSS selector")
+    scope.add_argument("--full", action="store_true", help="use the cleaned full body")
+    cli.add_argument("--chunk-chars", type=int, default=4000, help="soft chunk size in characters")
     args = cli.parse_args(argv)
+    if args.chunk_chars < 256:
+        cli.error("--chunk-chars must be at least 256")
+    if args.wait_for and args.render == "off":
+        cli.error("--wait-for requires --render")
     try:
         batch = sources(args)
         args.out.mkdir(parents=True, exist_ok=False)
@@ -165,11 +197,22 @@ def run(argv=None):
         return 2
 
     fetcher = Fetcher()
+    renderer = None
+
+    def render(url, data, encoding):
+        nonlocal renderer
+        if renderer is None:
+            from browser_render import Renderer
+            renderer = Renderer()
+        return renderer.render(url, data, encoding, fetcher, args.wait_for)
+
     seen = set()
     ok = 0
     failed = 0
     try:
-        with (args.out / "index.jsonl").open("x", encoding="utf-8") as index:
+        with (args.out / "index.jsonl").open("x", encoding="utf-8") as index, (
+            args.out / "chunks.jsonl"
+        ).open("x", encoding="utf-8") as chunk_file:
             for source, path in batch:
                 try:
                     if path is None:
@@ -184,14 +227,32 @@ def run(argv=None):
                             data, encoding = read_limited(stream), None
                     else:
                         data, encoding = fetcher.fetch(source)
-                    document, meta = convert(data, source, path is None, encoding)
+                    options = {"selector": args.selector, "full": args.full}
+                    try:
+                        initial = options if args.render != "always" or path else {}
+                        result = convert(data, source, path is None, encoding, **initial)
+                    except RenderNeeded:
+                        if path or args.render == "off":
+                            raise
+                        result = None
+                    if not path and (args.render == "always" or result is None):
+                        data = render(source, data, encoding)
+                        result = convert(data, source, True, "utf-8", rendered=True, **options)
+                    document, meta, body = result
                     stub = re.sub(r"[^a-z0-9]+", "-", meta["title"].lower()).strip("-")[:48] or "page"
                     suffix = hashlib.sha256(repr(key).encode()).hexdigest()[:20]
                     name = f"{stub}-{suffix}.md"
                     (args.out / name).write_text(document, encoding="utf-8")
-                    row = {"status": "ok", "file": name, **meta}
+                    parts = chunks(body, args.chunk_chars)
+                    for n, (heading_path, markdown) in enumerate(parts, 1):
+                        chunk_file.write(json.dumps({
+                            "source": source, "file": name, "chunk": n,
+                            "heading_path": heading_path, "markdown": markdown,
+                            "oversized": len(markdown) > args.chunk_chars,
+                        }, ensure_ascii=False) + "\n")
+                    row = {"status": "ok", "file": name, "chunks": len(parts), **meta}
                     ok += 1
-                except (OSError, URLError, ValueError) as exc:
+                except (OSError, URLError, ValueError, SelectorSyntaxError) as exc:
                     row = {"status": "error", "source": source, "error": str(exc)}
                     failed += 1
                 index.write(json.dumps(row, ensure_ascii=False) + "\n")
